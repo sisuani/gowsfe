@@ -1,6 +1,7 @@
 package wsfe
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -54,6 +55,10 @@ type CaeRequest struct {
 	} `json:"tributosArray"`
 	CbteTipoRef int32 `json:"cbteTipoRef"`
 	CbteNroRef  int64 `json:"cbteNroRef"`
+	// Comprobante asociado (opcionales). CbtePtoVtaRef: PV del comprobante asociado; si es 0 se usa el
+	// PV de la cabecera. CbteFchRef: fecha (yyyymmdd) del comprobante asociado; si es "" no se informa.
+	CbtePtoVtaRef int32  `json:"cbtePtoVtaRef"`
+	CbteFchRef    string `json:"cbteFchRef"`
 	CanMisMonExt string `json:"canMisMonExt"`
 	CondicionIVAReceptorId int32 `json:"condicionIVAReceptorId"`
 }
@@ -116,23 +121,37 @@ func isTimeoutError(err error) bool {
 }
 
 func (s *Service) GetUltimoComp(cabRequest *CabRequest) (int32, error) {
+	return s.GetUltimoCompTimeout(cabRequest, RequestTimeout)
+}
+
+// GetUltimoCompTimeout es GetUltimoComp con un timeout propio para esta llamada (el POS lo usa como
+// chequeo rápido de conexión antes de facturar, sin esperar los 60 s de RequestTimeout).
+// Los errores que devuelve ARCA (p.ej. token vencido) salen como *AfipError, con su código, para
+// poder distinguirlos de un error de comunicación.
+func (s *Service) GetUltimoCompTimeout(cabRequest *CabRequest, timeout time.Duration) (int32, error) {
 	feCompUltimoAutorizado := FECompUltimoAutorizado{
 		Auth:     s.getAuth(cabRequest.Cuit),
 		PtoVta:   cabRequest.PtoVta,
 		CbteTipo: cabRequest.CbteTipo,
 	}
 
-	feCompUltimoAutorizadoResponse, err := s.serviceSoap.FECompUltimoAutorizado(&feCompUltimoAutorizado)
+	if timeout <= 0 || timeout > RequestTimeout {
+		timeout = RequestTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	feCompUltimoAutorizadoResponse, err := s.serviceSoap.FECompUltimoAutorizadoContext(ctx, &feCompUltimoAutorizado)
 	if err != nil {
-		if isTimeoutError(err) {
-			return -1, fmt.Errorf("timeout: el servicio AFIP no respondió en %s", RequestTimeout)
+		if isTimeoutError(err) || errors.Is(err, context.DeadlineExceeded) {
+			return -1, fmt.Errorf("timeout: el servicio AFIP no respondió en %s", timeout)
 		}
 		return -1, err
 	}
 
 	result := feCompUltimoAutorizadoResponse.FECompUltimoAutorizadoResult
-	if result.Errors != nil && len(result.Errors.Err) > 0 {
-		return -1, fmt.Errorf("error AFIP (código %d): %s", result.Errors.Err[0].Code, result.Errors.Err[0].Msg)
+	if err := errorsToAfipError(result.Errors); err != nil {
+		return -1, err
 	}
 
 	return result.CbteNro, nil
@@ -184,13 +203,22 @@ func (s *Service) CaeRequest(cabRequest *CabRequest, caeRequest *CaeRequest) (st
 		FchServHasta:           "",
 	}
 
-	if cabRequest.CbteTipo != FacturaC && cabRequest.CbteTipo != NotaCreditoC &&
-		(caeRequest.ImpIVA > 0 || caeRequest.ImpNeto > 0) {
+	// Los comprobantes clase C no informan IVA (1443).
+	if !esTipoC(cabRequest.CbteTipo) && (caeRequest.ImpIVA > 0 || caeRequest.ImpNeto > 0) {
 		feDetRequest.Iva = &arrayOfAlicIvas
+	}
+
+	if caeRequest.CbteFchRef != "" && !isDigits(caeRequest.CbteFchRef, 8) {
+		return "", "", fmt.Errorf("cbteFchRef inválido %q, formato yyyymmdd (10213)", caeRequest.CbteFchRef)
 	}
 
 	if caeRequest.CbteNroRef > 0 && caeRequest.CbteTipoRef > 0 {
 		cbtesAsoc := make([]*CbteAsoc, 0)
+		// El comprobante asociado puede haberse emitido en otro PV (p.ej. una factura CAEA o de otra terminal).
+		ptoVtaRef := caeRequest.CbtePtoVtaRef
+		if ptoVtaRef <= 0 {
+			ptoVtaRef = cabRequest.PtoVta
+		}
 		cuit := ""
 		if caeRequest.DocNro > 0 {
 			docStr := strconv.FormatInt(caeRequest.DocNro, 10)
@@ -200,10 +228,10 @@ func (s *Service) CaeRequest(cabRequest *CabRequest, caeRequest *CaeRequest) (st
 		}
 		cbteAsoc := CbteAsoc{
 			Tipo:    caeRequest.CbteTipoRef,
-			PtoVta:  cabRequest.PtoVta,
+			PtoVta:  ptoVtaRef,
 			Nro:     caeRequest.CbteNroRef,
 			Cuit:    cuit,
-			CbteFch: caeRequest.CbteFch,
+			CbteFch: caeRequest.CbteFchRef, // antes se enviaba la fecha de la NC; es opcional, vacío = no se informa
 		}
 		cbtesAsoc = append(cbtesAsoc, &cbteAsoc)
 		arrayOfCbteAsoc := ArrayOfCbteAsoc{

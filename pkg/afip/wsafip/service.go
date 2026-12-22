@@ -11,7 +11,9 @@ import (
 	"github.com/hooklift/gowsdl/soap"
 )
 
-const RequestTimeout = 60 * time.Second
+// RequestTimeout es el timeout del login con WSAA. Es variable para que la lib pueda usar uno más
+// corto en los logins que hace el POS (ver CreateWSFEServiceTimeout).
+var RequestTimeout = 60 * time.Second
 
 // URLWSAATesting ... wsdl de wsaa en environment de homolagación de afip
 const URLWSAATesting string = "https://wsaahomo.afip.gov.ar/ws/services/LoginCms?WSDL"
